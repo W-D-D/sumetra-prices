@@ -7,12 +7,13 @@ daily sales history, and writes prices.json / history.json for sumetra.org.
 Required env: CSFLOAT_API_KEY (repo secret — never committed).
 """
 import json
+import math
 import os
 import sys
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 # NOTE: env var name is CSFLOAT_API_KEY.
 API_KEY = os.environ.get("CSFLOAT_API_KEY", "")
@@ -64,13 +65,53 @@ def csfloat_lowest(name):
         return None
 
 
-def csfloat_history(name):
-    """CSFloat daily average sale prices: [(iso, usd)] ascending.
+def parse_sales_history(rows):
+    """Return valid (UTC day, USD sale average, sale count or None) triples."""
+    if not isinstance(rows, list):
+        raise ValueError("graph response is not a list")
+    points = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        try:
+            raw_price = row["avg_price"]
+            if isinstance(raw_price, bool):
+                continue
+            usd = round(float(raw_price) / 100, 2)
+            if not math.isfinite(usd) or usd <= 0:
+                continue
+            dt = datetime.fromisoformat(row["day"].replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                continue
+            day = dt.astimezone(timezone.utc).strftime("%Y-%m-%dT00:00:00Z")
+            count = row.get("count")
+            # A reported zero/negative count cannot establish a sale average.
+            # Missing/unknown counts remain null, never invented as zero.
+            if isinstance(count, float) and math.isfinite(count) and count.is_integer():
+                count = int(count)
+            if isinstance(count, int) and not isinstance(count, bool):
+                if count <= 0:
+                    continue
+            else:
+                count = None
+        except (AttributeError, KeyError, ValueError, TypeError, OverflowError):
+            continue
+        observation = (usd, count)
+        if day in points and points[day] != observation:
+            # The API is a daily series. Identical duplicates are benign;
+            # conflicting duplicates have no safe order of precedence.
+            raise ValueError(f"conflicting graph observations for {day}")
+        points[day] = observation
+    if rows and not points:
+        raise ValueError("graph returned rows but no valid sales observations")
+    return [(day, usd, count) for day, (usd, count) in sorted(points.items())]
 
-    Uses the public, unauthenticated graph endpoint:
-        GET /api/v1/history/{market_hash_name}/graph
-    -> [{"count": n, "day": "2026-09-22T00:00:00Z", "avg_price": 7616}, ...]
-    (avg_price is in cents.) Returns None on failure.
+
+def csfloat_history(name):
+    """CSFloat daily average sale prices and counts; None on fetch/parse failure.
+
+    The public graph endpoint returns count, day, and avg_price (cents).
+    An empty list is a successful response with no sale observations.
     """
     q = urllib.parse.quote(name, safe="")
     url = f"https://csfloat.com/api/v1/history/{q}/graph"
@@ -79,31 +120,107 @@ def csfloat_history(name):
         if status != 200:
             print(f"  csfloat graph HTTP {status} for {name}", file=sys.stderr)
             return None
-        pts = []
-        for row in json.loads(body):
-            try:
-                usd = round(float(row["avg_price"]) / 100, 2)
-                dt = datetime.fromisoformat(
-                    row["day"].replace("Z", "+00:00")
-                )
-                pts.append(
-                    (dt.strftime("%Y-%m-%dT%H:%M:%SZ"), usd)
-                )
-            except (KeyError, ValueError, TypeError):
-                continue
-        pts.sort(key=lambda p: p[0])
-        return pts
+        return parse_sales_history(json.loads(body))
     except Exception as e:  # noqa: BLE001 - keep the cron green
         print(f"  csfloat graph error for {name}: {e}", file=sys.stderr)
         return None
 
 
+def merge_history(old, fresh_by_item, now):
+    """Keep legacy [day, USD] points readable and attach provenance separately.
+
+    Only graph observations receive sales provenance; old points with unknown
+    provenance are retained, not relabelled or deleted. No listing snapshots are
+    inserted into the history on failures. Listing data remains in prices.json.
+    """
+    if not isinstance(old, dict) or not isinstance(old.get("items", {}), dict):
+        raise ValueError("existing history items are malformed; refusing to rewrite")
+    old_items = old.get("items", {})
+    old_meta = old.get("point_meta", {})
+    # Invalid optional metadata cannot be trusted. Keep all existing prices.
+    if not isinstance(old_meta, dict):
+        old_meta = {}
+    merged, metadata, coverage, alerts = {}, {}, {}, {}
+    for name in ITEMS:
+        series = {iso: usd for iso, usd in (old_items.get(name) or [])}
+        item_meta = old_meta.get(name)
+        if not isinstance(item_meta, dict):
+            item_meta = {}
+        meta = {iso: value for iso, value in item_meta.items()
+                if iso in series and isinstance(value, dict)
+                and value.get("source") == "csfloat_sale_average"}
+        fresh = fresh_by_item.get(name)
+        if fresh is not None:
+            for iso, usd, count in fresh:
+                prior = meta.get(iso, {})
+                prior_count = prior.get("sale_count")
+                usable_prior_count = (isinstance(prior_count, int)
+                                      and not isinstance(prior_count, bool)
+                                      and prior_count > 0)
+                if count is None and series.get(iso) == usd and usable_prior_count:
+                    # Preserve the last known count for the same quoted average,
+                    # but identify it as carried forward, not a new report.
+                    count = prior_count
+                    count_status = "previous_observation"
+                    count_as_of = prior.get("sale_count_as_of")
+                elif count is not None:
+                    count_status = "reported"
+                    count_as_of = now
+                else:
+                    # A changed price cannot inherit another observation's count.
+                    count_status = "not_reported"
+                    count_as_of = None
+                series[iso] = usd
+                meta[iso] = {"source": "csfloat_sale_average", "sale_count": count,
+                             "sale_count_status": count_status,
+                             "sale_count_as_of": count_as_of}
+        merged[name] = sorted(series.items())
+        metadata[name] = dict(sorted(meta.items()))
+        verified_days = sorted(meta)
+        coverage[name] = {
+            "fetch_status": "error" if fresh is None else "ok" if fresh else "empty",
+            "last_attempt": now,
+            "latest_verified_sale_day": verified_days[-1] if verified_days else None,
+            "legacy_unknown_points": len(series) - len(verified_days),
+        }
+        # Explain large changes, do not smooth, replace, or discard them.
+        # Compare preceding verified sale days no more than seven days apart;
+        # cap the report at the latest 30 days, not the underlying history.
+        item_alerts = []
+        cutoff = datetime.fromisoformat(now.replace("Z", "+00:00")) - timedelta(days=30)
+        for prev, day in zip(verified_days, verified_days[1:]):
+            dt = datetime.fromisoformat(day.replace("Z", "+00:00"))
+            prior = datetime.fromisoformat(prev.replace("Z", "+00:00"))
+            if dt < cutoff or (dt - prior).days > 7:
+                continue
+            previous, current = series[prev], series[day]
+            if previous <= 0 or current <= 0:
+                continue
+            ratio = current / previous
+            if ratio >= 2 or ratio <= 0.5:
+                item_alerts.append({
+                    "day": day, "previous_day": prev,
+                    "ratio": round(ratio, 4),
+                    "sale_count": meta[day].get("sale_count"),
+                    "previous_sale_count": meta[prev].get("sale_count"),
+                    "sale_count_status": meta[day].get("sale_count_status", "unknown"),
+                    "previous_sale_count_status": meta[prev].get("sale_count_status", "unknown"),
+                    "reason": "large_change_between_verified_sale_days",
+                })
+        alerts[name] = item_alerts
+    return {"schema_version": 2, "updated": now, "items": merged,
+            "point_meta": metadata, "coverage": coverage,
+            "large_change_flags": alerts}
+
+
 def load_json(path):
+    # A missing file is a clean launch. A present but unreadable or invalid
+    # file must stop the job rather than silently discard historical data.
     try:
         with open(path, encoding="utf-8") as f:
             return json.load(f)
-    except (OSError, ValueError):
-        return None
+    except FileNotFoundError:
+        return {}
 
 
 def main():
@@ -111,6 +228,9 @@ def main():
         print("CSFLOAT_API_KEY env var is empty — aborting.", file=sys.stderr)
         sys.exit(1)
 
+    old = load_json("history.json")
+    if not isinstance(old, dict) or not isinstance(old.get("items", {}), dict):
+        raise ValueError("existing history items are malformed; refusing to rewrite")
     now = datetime.now(timezone.utc).isoformat()
     prices = {}
     for name in ITEMS:
@@ -130,32 +250,20 @@ def main():
             ensure_ascii=False,
         )
 
-    # Merge histories: keep old days, overwrite with fresh ones.
-    # Primary source is CSFloat daily sales averages. If the graph endpoint
-    # fails for an item (e.g. newer charms), fall back to recording today's
-    # lowest CSFloat listing as that day's point so history still accumulates.
-    old = load_json("history.json") or {}
-    old_items = old.get("items", {})
-    today = datetime.now(timezone.utc).strftime("%Y-%m-%dT00:00:00Z")
-    merged = {}
+    # Fetch histories separately from listings. Preserve old history on failure;
+    # an empty graph is not a reason to insert an asking price as a sale.
+    fresh_by_item = {}
     for name in ITEMS:
-        series = {iso: usd for iso, usd in (old_items.get(name) or [])}
         fresh = csfloat_history(name)
-        print(f"{'OK ' if fresh else 'MISS'} csfloat history | {name}")
-        if fresh:
-            for iso, usd in fresh:
-                series[iso] = usd
-        elif prices.get(name, {}).get("usd") is not None:
-            # Fallback: today's lowest listing becomes today's history point.
-            series[today] = prices[name]["usd"]
-            print(f"  fallback: listing snapshot for {name}")
-        merged[name] = sorted(series.items())
+        print(f"{'ERROR' if fresh is None else 'OK' if fresh else 'EMPTY'} csfloat history | {name}")
+        fresh_by_item[name] = fresh
         time.sleep(2)
 
-    with open("history.json", "w", encoding="utf-8") as f:
-        json.dump(
-            {"updated": now, "items": merged}, f, ensure_ascii=False
-        )
+    # Validate and serialize before opening the output; install atomically.
+    updated_history = json.dumps(merge_history(old, fresh_by_item, now), ensure_ascii=False)
+    with open("history.json.tmp", "w", encoding="utf-8") as f:
+        f.write(updated_history)
+    os.replace("history.json.tmp", "history.json")
 
     print("wrote prices.json + history.json")
 
